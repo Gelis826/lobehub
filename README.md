@@ -1,3 +1,65 @@
+# LobeHub · 小团队单机部署
+
+面向内部聊天、文件问答和常驻个人助理。以单机、单应用实例和已有模型 API 为起点，按 20～50 个同时发起请求的用户设计验证流程。日常负载较低时，无需提前增加中间件。
+
+> 试用配置，尚未完成容器联调或并发压测。只调整运行时依赖，保留上游应用代码与原部署目录。下方上游安装脚本会部署完整环境，轻量版请按本节操作。
+
+## 服务选择
+
+| 常驻服务 | 职责 | 宿主机入口 |
+| --- | --- | --- |
+| lobe | Web、登录、对话和模型调用 | 127.0.0.1:3210 |
+| gateway | 服务端 Agent 运行与 WebSocket 通信 | 127.0.0.1:8787 |
+| postgresql | PostgreSQL 17 与 pgvector，统一存储业务数据和向量 | 仅容器网络 |
+| rustfs | 私有 S3 存储，保存附件及知识库原文 | 127.0.0.1:9000 |
+
+首次启动还有一个 rustfs-init 容器，用来建桶和设置跨域规则，退出码 0 表示成功。关闭设备网关的宿主机端口和存储控制台。默认省去 Redis、SearXNG 和 Elasticsearch，不提供本地元搜索服务。单实例试用时重点核对无 Redis 条件下的会话、记忆提取与后台任务。若某项功能要求 Redis，先单独补回该服务与 REDIS_URL。
+
+普通搜索使用 [pg_like](https://lobehub.com/docs/self-hosting/advanced/full-text-search)，按子串匹配，省去 ParadeDB 与 BM25 索引。历史消息增多后若搜索变慢，先测查询延迟。向量检索仍需要可用的嵌入模型。
+
+## 本机试用
+
+准备 Docker Compose v2、Node.js 20+（只在初始化时使用）和一个可用的模型接口。首次使用空数据卷，勿直接挂载旧版 ParadeDB 数据目录。
+
+```bash
+cd docker-compose/lite
+node init.mjs
+docker compose config --quiet
+docker compose up -d
+docker compose ps -a
+docker compose logs --tail=80 lobe gateway rustfs-init
+```
+
+脚本只创建一次 .env，拒绝覆盖已有密钥。备份该文件，不要上传到 Git。后续启动只需在同一目录运行 docker compose up -d。确认数据库迁移完成后打开 http://localhost:3210，在模型服务设置中填入服务地址、密钥和模型名，先完成一次流式对话。容器内的 localhost 指向容器自身，访问外部模型请填写可达地址。
+
+默认拉取上游应用镜像。修改源码后在仓库根目录运行 `docker build -t lobehub-local:dev .`，将 [compose.yaml](docker-compose/lite/compose.yaml) 中 lobe.image 改为 lobehub-local:dev，再执行 `docker compose -f docker-compose/lite/compose.yaml up -d lobe`。正式上线前将浮动镜像标签固定到已验收的版本或摘要。
+
+## 内网发布与验收
+
+1. 在同机反向代理上配置三个 HTTPS 入口。把 .env 中 APP_URL、S3_ENDPOINT、AGENT_GATEWAY_URL 分别改为员工浏览器可访问的站点、存储、网关地址，末尾不加斜杠。网关允许 WebSocket 升级，主站关闭流式响应缓冲，存储转发保留 Host。修改后重新运行 docker compose up -d。
+2. 限制注册和访问范围。用两个普通账号验证会话、记忆、附件与知识库隔离。上传一份测试文件，验证预览、下载、问答及未授权访问。桶默认私有，如遇 403，检查签名、域名与跨域配置，避免直接开放匿名读取。
+3. 创建一次短周期任务，关闭浏览器后检查结果与执行次数。网关重启可能中断运行中的任务。企业微信按[官方指南](https://lobehub.com/docs/usage/channels/wecom)另行接入，单独验收用户映射和定时推送。
+4. 外接模型时可用 4 核 8～16 GB 作为试验起点。先测 5 人，再测 20、35、50 人同时流式对话，每档持续 10 分钟。固定模型和输入长度，记录首字延迟 P95、失败率、429、内存峰值与数据库连接数。再混入文件上传和定时任务。遇到 429 先检查模型配额，出现内存压力先错峰文档导入。以实测通过的档位为上线容量。
+
+## 瀚高兼容性试验
+
+默认使用 PostgreSQL。若试用瀚高主导的 IvorySQL，单独建测试库，使用 PostgreSQL 兼容模式，安装对应版本的 pgvector。在测试库执行以下检查。
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+SELECT '[1,2,3]'::vector <-> '[4,5,6]'::vector;
+```
+
+在配置副本中修改 lobe.environment 里的 DATABASE_URL，删除 lobe.depends_on.postgresql 和本地 postgresql 服务，保留 FTS_SEARCH_PROVIDER=pg_like。用独立环境验证首次迁移、升级、中文搜索和文档向量召回。尚未验证 IvorySQL 或 HGDB 的具体发行版。
+
+## 备份和升级
+
+在维护窗口暂停写入，备份 .env、数据库和 rustfs-data 卷。进入轻量目录，在仓库外准备好仅自己可访问的备份目录后执行 `docker compose exec -T postgresql pg_dump -U postgres -Fc lobechat > "$HOME/lobechat.dump"`，确认导出成功，勿提交备份。用独立环境演练恢复后再升级。迁移失败时恢复匹配的镜像、数据库、文件和密钥。日常停机用 docker compose stop，避免 down -v 删除数据。
+
+[上游部署文档](https://lobehub.com/docs/self-hosting/platform/docker-compose) · [项目许可](LICENSE)
+
+---
+
 <div align="center"><a name="readme-top"></a>
 
 [![][image-banner]][cloud-link]
